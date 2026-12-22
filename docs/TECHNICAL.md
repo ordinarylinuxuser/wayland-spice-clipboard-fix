@@ -9,17 +9,22 @@ Solution: Bridge process that copies from Wayland to X11 clipboard.
 ## Implementation
 
 ### Display Detection
-1. Check existing DISPLAY environment variable
-2. Look for /tmp/.X11-unix/X0 socket
-3. Scan all X server sockets
-4. Default to :0
+1. Use DISPLAY from the environment, or :0
+2. Wait up to 30 seconds for that X server to accept connections
 
 ### Clipboard Sync
-- Poll Wayland clipboard every second
+- `wl-paste --watch` reports each Wayland clipboard change (needs a compositor with the data-control protocol, such as KWin)
 - Compare with previous content to avoid redundant syncing
+- Skip content that spice-vdagent or an X11 app already holds on the X11 clipboard, so a host copy is not sent back to the host
 - Forward changes to X11 clipboard
-- When the clipboard offers an image, forward that image (image/png, then jpeg, bmp, or tiff) instead of text. Copying a file in a file manager is not a picture.
+- When the clipboard offers an image, that image (image/png, then jpeg, bmp, or tiff) decides what is new and goes along with any text. Copying a file in a file manager is not a picture.
 - Log activity for debugging
+
+### Formats
+`src/x11-offer.c` owns the X11 clipboard with every format of the copy (text, HTML, copied files, the hint that keeps passwords out of clipboard history). KWin mirrors the X11 clipboard back to Wayland, so with a single-format tool like `xclip` the guest's own clipboard would be reduced to that format. When a copy includes a supported picture, other `image/*` conversions of it are left out. The host receives the text and the picture; SPICE carries nothing else.
+
+### PRIMARY Selection
+`src/vdagent-no-primary.c` is preloaded into spice-vdagent through a systemd drop-in. It swaps PRIMARY for an unused selection in `gtk_clipboard_get()`, so the agent never reads or sets highlighted text. `tests/test-no-primary.py` checks this on a private Xvfb display without touching the live agent.
 
 ### Error Handling
 - Service restarts on failures
@@ -30,7 +35,7 @@ Solution: Bridge process that copies from Wayland to X11 clipboard.
 
 - Memory usage: 2-6MB
 - CPU impact: minimal, brief spikes during sync operations
-- Polling interval: 1 second (balances responsiveness vs resource usage)
+- Event-driven: idle until the clipboard changes
 
 ## Security
 

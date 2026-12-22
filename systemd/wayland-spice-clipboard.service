@@ -9,7 +9,7 @@ After=graphical-session.target spice-vdagent.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/wayland-spice-clipboard
+ExecStart=%h/.local/lib/wayland-spice-clipboard/wayland-spice-clipboard
 Restart=on-failure
 RestartSec=5
 

@@ -13,20 +13,12 @@ if [ "$XDG_SESSION_TYPE" != "wayland" ]; then
 fi
 
 echo "Installing dependencies..."
-sudo pacman -S wl-clipboard xclip spice-vdagent
+sudo pacman -S wl-clipboard xclip spice-vdagent gcc pkgconf gtk3
 
-echo "Installing bridge script..."
-sudo cp scripts/wayland-spice-clipboard /usr/local/bin/
-sudo chmod +x /usr/local/bin/wayland-spice-clipboard
-
-echo "Setting up service..."
-mkdir -p ~/.config/systemd/user
-# Drop any enable symlink from a previous install (the unit used to be
-# WantedBy=default.target; it is now WantedBy=graphical-session.target).
-systemctl --user disable --now wayland-spice-clipboard.service 2>/dev/null || true
-cp systemd/wayland-spice-clipboard.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now wayland-spice-clipboard.service
+echo "Installing bridge and agent shim..."
+./scripts/install-user.sh
+# Earlier versions installed the bridge here.
+sudo rm -f /usr/local/bin/wayland-spice-clipboard
 
 echo "Setting up spice agent..."
 if [ -f /usr/lib/systemd/user/spice-vdagent.service ]; then

@@ -24,7 +24,11 @@ if [ -z "$XAUTHORITY" ]; then
 fi
 
 READY_TIMEOUT=30      # seconds to wait for the X server before giving up
-MAX_SYNC_FAILURES=5   # consecutive xclip failures before exiting for a restart
+READ_TIMEOUT="${READ_TIMEOUT:-10}"  # seconds to wait for a clipboard owner
+FORMAT_TIMEOUT=3      # same, for formats other than the main text or image
+MAX_READ_TRIES=3      # attempts when a clipboard owner does not answer
+X11_OFFER="${X11_OFFER:-$(dirname "$(readlink -f "$0")")/x11-offer}"
+MAX_SYNC_FAILURES=5   # consecutive x11-offer failures before exiting for a restart
 
 log() {
     echo "$*"
@@ -34,7 +38,7 @@ log() {
 # clipboard too, so only treat a display-open failure as "not ready".
 x_display_ready() {
     local err
-    err=$(xclip -selection clipboard -o 2>&1 >/dev/null)
+    err=$(timeout 5 xclip -selection clipboard -o -t TARGETS 2>&1 >/dev/null)
     ! grep -qiE "can't open display|authorization required|connection refused" <<<"$err"
 }
 
@@ -55,21 +59,46 @@ until [ -S "$x_socket" ] && x_display_ready; do
     waited=$((waited + 1))
 done
 
-if ! wl-paste --list-types >/dev/null 2>&1; then
-    log "Warning: cannot reach Wayland display $WAYLAND_DISPLAY yet; will keep polling"
-fi
-
-last_kind=""
-last_clipboard=""
-last_image_hash=""
-last_image_target=""
 failures=0
+retry=""
 
-# xclip -i forks a child that keeps serving the selection and inherits our
-# stderr, so capturing stderr through a pipe would block forever. Use a file.
-errfile=$(mktemp -t wayland-spice-clipboard.XXXXXX)
-imgfile=$(mktemp -t wayland-spice-clipboard.XXXXXX)
-trap 'rm -f "$errfile" "$imgfile"' EXIT
+# Clipboard contents pass through here; keep them off disk where possible.
+workdir=$(mktemp -d -p "$XDG_RUNTIME_DIR" wayland-spice-clipboard.XXXXXX) || exit 1
+datafile="$workdir/data"
+checkfile="$workdir/check"
+# x11-offer leaves a child serving the selection that inherits our stderr, so
+# capturing stderr through a pipe would block forever. Use a file.
+errfile="$workdir/errors"
+watch_pid=""
+cleanup() {
+    rm -rf "$workdir"
+    [ -z "$watch_pid" ] || kill "$watch_pid" 2>/dev/null
+}
+trap cleanup EXIT
+trap 'exit 0' TERM
+trap 'exit 130' INT
+
+# A clipboard owner that never answers must not hang the bridge. Both return 124
+# on timeout.
+paste_wayland() {
+    timeout "$READ_TIMEOUT" wl-paste "$@" 2>/dev/null
+}
+
+paste_x11() {
+    timeout "$READ_TIMEOUT" xclip -selection clipboard -o -t "$1" 2>/dev/null
+}
+
+# Returns 0 when a real X11 client owns the X11 clipboard: spice-vdagent after
+# a host copy, or an X11 app. Taking the selection from spice-vdagent would send
+# the host its own data back; an app needs no help to be seen by the agent.
+# Our own x11-offer counts too: what it holds needs no publishing again.
+#
+# KWin also owns the X11 clipboard while an X11 window has focus, mirroring the
+# Wayland one, but gives it up on focus loss, so that copy must be published.
+# KWin does not offer MULTIPLE; GTK (spice-vdagent) does.
+x11_client_owns_clipboard() {
+    paste_x11 TARGETS | grep -qx MULTIPLE
+}
 
 # spice-vdagent maps these X11 targets to SPICE image clipboard types. PNG is
 # first because every image-capable SPICE client supports it. Wayland image/jpg
@@ -99,81 +128,161 @@ pick_image_type() {
     fi
 }
 
-record_xclip_failure() {
+record_publish_failure() {
     failures=$((failures + 1))
     local err
     err=$(tr '\n' ' ' <"$errfile")
-    log "Failed to set X clipboard ($failures/$MAX_SYNC_FAILURES): ${err:-xclip exited non-zero}"
+    log "Failed to set X clipboard ($failures/$MAX_SYNC_FAILURES): ${err:-x11-offer exited non-zero}"
     if [ "$failures" -ge "$MAX_SYNC_FAILURES" ]; then
         log "Error: giving up after $failures consecutive failures; exiting for restart"
         exit 1
     fi
 }
 
-# Returns 0 when the image clipboard was handled (published, unchanged, or
-# xclip failed and was recorded). Returns 1 when the bytes were missing or
-# empty so the caller can fall through to text.
-sync_image() {
-    local wayland_type="$1"
-    local x11_target="$2"
-    local hash bytes
+# collect_formats <kind> <types>
+# Reads every other format of the current offer and adds it to the offers array.
+# KWin mirrors what we publish back to Wayland, so a format left out here (HTML,
+# copied files, the password hint for clipboard managers) is lost in the guest.
+collect_formats() {
+    local kind="$1" types="$2"
+    local type n=0 i names=() pids=()
 
-    if ! wl-paste --type "$wayland_type" >"$imgfile" 2>/dev/null || [ ! -s "$imgfile" ]; then
-        return 1
+    while read -r type; do
+        case "$type" in
+            '' | TARGETS | TIMESTAMP | MULTIPLE | SAVE_TARGETS | DELETE) continue ;;
+            text/plain* | UTF8_STRING | STRING | TEXT | COMPOUND_TEXT)
+                # x11-offer's "text" covers all of these.
+                [ "$kind" = image ] && [[ " ${names[*]} " != *" text "* ]] || continue
+                type=text ;;
+            # One picture is enough; apps may offer a dozen conversions of it.
+            image/*) [ "$kind" != image ] || continue ;;
+        esac
+        n=$((n + 1))
+        names+=("$type")
+        READ_TIMEOUT=$FORMAT_TIMEOUT paste_wayland --no-newline --type "$type" \
+            >"$workdir/format$n" &
+        pids+=($!)
+    done < <(sort -u <<<"$types")
+
+    # Name the jobs: a bare wait would also wait for the clipboard watcher.
+    for i in "${!pids[@]}"; do
+        if wait "${pids[$i]}"; then
+            offers+=("${names[$i]}=$workdir/format$((i + 1))")
+        fi
+    done
+}
+
+# publish <kind> <wayland type> <x11 target> <all wayland types>
+# Copies the Wayland clipboard to the X11 one. The named type decides whether it
+# is new; the other formats go along. Returns 1 only when that type had no data,
+# so the caller can try another.
+publish() {
+    local kind="$1" wayland_type="$2" x11_target="$3" types="$4"
+    local offers
+    local from_client=""
+
+    paste_wayland --no-newline --type "$wayland_type" >"$datafile"
+    if [ $? -eq 124 ]; then
+        retry=1
+        return 0
+    fi
+    [ -s "$datafile" ] || return 1
+
+    if x11_client_owns_clipboard; then
+        from_client=1
+        paste_x11 "$x11_target" >"$checkfile"
+        if [ $? -eq 124 ]; then
+            retry=1
+            return 0
+        fi
+        if cmp -s "$datafile" "$checkfile"; then
+            return 0
+        fi
     fi
 
-    hash=$(sha256sum "$imgfile" | awk '{print $1}')
-    if [ "$last_kind" = "image" ] && [ "$hash" = "$last_image_hash" ] && [ "$x11_target" = "$last_image_target" ]; then
+    if [ "$kind" = text ]; then
+        offers=("text=$datafile")
+    else
+        offers=("$x11_target=$datafile")
+    fi
+    collect_formats "$kind" "$types"
+
+    # Publishing an outdated copy would bring it back over the newer one. Just
+    # after a host copy, spice-vdagent can answer with the previous copy's data.
+    # Such late answers come first, so a second read shows the real one.
+    sleep 0.1
+    # If it differs, start over; by then late answers are out of the way, so do
+    # not insist again: some apps encode a picture anew for every read.
+    if [ -n "$from_client" ] && [ "$tries" -eq 0 ]; then
+        paste_wayland --no-newline --type "$wayland_type" >"$checkfile"
+        if ! cmp -s "$datafile" "$checkfile"; then
+            retry=1
+            return 0
+        fi
+    fi
+    # A newer change has been reported: leave the work to that report.
+    if read -r -t 0 -u 3; then
         return 0
     fi
 
-    if xclip -selection clipboard -t "$x11_target" -i "$imgfile" 2>"$errfile"; then
-        bytes=$(wc -c <"$imgfile" | tr -d ' ')
-        log "Synced image: $x11_target $bytes bytes"
-        last_kind="image"
-        last_image_hash="$hash"
-        last_image_target="$x11_target"
+    if "$X11_OFFER" "${offers[@]}" 2>"$errfile" 3<&-; then
+        log "Synced $kind: $(wc -c <"$datafile") bytes, ${#offers[@]} format(s)"
         failures=0
     else
-        # Keep last_* so the next poll retries. Do not fall through to text:
-        # that would replace the selection and drop the picture.
-        record_xclip_failure
-        return 0
+        record_publish_failure
     fi
 }
 
-sync_text() {
-    local current_clipboard
-    current_clipboard=$(wl-paste --no-newline 2>/dev/null || true)
+sync_clipboard() {
+    local types
+    types=$(paste_wayland --list-types || true)
 
-    if [ -z "$current_clipboard" ]; then
+    # An image offer wins over text; any text goes along as another format. A
+    # failed or empty image read falls through so a stale type list still syncs
+    # text.
+    if pick_image_type "$types" && publish image "$wayland_type" "$x11_target" "$types"; then
         return
     fi
-    if [ "$last_kind" = "text" ] && [ "$current_clipboard" = "$last_clipboard" ]; then
-        return
-    fi
-
-    if printf '%s' "$current_clipboard" | xclip -selection clipboard -i 2>"$errfile"; then
-        log "Synced: $(printf '%s' "$current_clipboard" | wc -c) chars"
-        last_kind="text"
-        last_clipboard="$current_clipboard"
-        failures=0
-    else
-        record_xclip_failure
-    fi
+    # Without --type text, wl-paste would hand over e.g. raw GIF bytes when no
+    # text is offered.
+    publish text text UTF8_STRING "$types"
 }
 
-while true; do
-    types=$(wl-paste --list-types 2>/dev/null || true)
+# Print a line whenever the Wayland clipboard changes, and once at start-up.
+# Without --type, wl-paste only reports offers that include text. Ends when
+# either watcher does, e.g. because the compositor went away.
+watch_clipboard() {
+    trap 'kill $(jobs -p) 2>/dev/null' EXIT
+    trap 'exit 143' TERM
+    wl-paste --watch echo &
+    wl-paste --type image --watch echo &
+    wait -n
+}
 
-    # An image offer wins over text. Publishing text would replace the X11
-    # selection and drop the picture. A failed or empty image read falls
-    # through so a stale type list still syncs text.
-    if pick_image_type "$types" && sync_image "$wayland_type" "$x11_target"; then
-        :
-    else
-        sync_text
-    fi
+exec 3< <(watch_clipboard)
+watch_pid=$!
 
-    sleep 1
+while read -r -u 3; do
+    # Retry now, rather than at the next copy, when publishing failed or a
+    # clipboard owner did not answer. record_publish_failure limits the former.
+    tries=0
+    while :; do
+        before=$failures
+        retry=""
+        sync_clipboard
+        rm -f "${workdir:?}"/*
+        if [ -n "$retry" ]; then
+            tries=$((tries + 1))
+            if [ "$tries" -ge "$MAX_READ_TRIES" ]; then
+                log "Clipboard owner did not answer; skipped this copy"
+                break
+            fi
+        elif [ "$failures" -le "$before" ]; then
+            break
+        fi
+        sleep 1
+    done
 done
+
+log "Error: lost the Wayland clipboard watcher; exiting for restart"
+exit 1

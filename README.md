@@ -34,7 +34,8 @@ cd wayland-spice-clipboard-fix
 ## Features
 
 - Auto-detects X11 display
-- Handles clipboard content properly
+- Keeps formatted text and copied files intact in the guest
+- Keeps highlighted text (the PRIMARY selection) from overwriting the clipboard
 - Systemd integration
 - Automatic restart on failures
 - Easy installation and removal
@@ -53,9 +54,9 @@ journalctl --user -u wayland-spice-clipboard.service -f
 
 ## How it works
 
-1. Bridge monitors Wayland clipboard with wl-paste
+1. Bridge watches the Wayland clipboard with `wl-paste --watch`
 2. Auto-detects correct X11 display
-3. Forwards clipboard content to X11 via xclip. An offered image is forwarded as image/png (or jpeg, bmp, or tiff) instead of text.
+3. Forwards clipboard content to X11 with all its formats, except what came from the host. The host can use the text and an image/png (or jpeg, bmp, or tiff).
 4. spice-vdagent reads X11 clipboard and syncs to host
 5. systemd manages the bridge service lifecycle
 
